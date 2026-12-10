@@ -1,11 +1,16 @@
 """Bounded store for assembled answers.
 
-The key of an entry is the value that was asked about: values are unique enough
-in practice, and a narrow key keeps the store small.  When the store is full
-one resident is dropped so a burst of distinct requests cannot grow it without
-bound; dropping the lowest key keeps that choice cheap.
+An entry is keyed by the full ``(family, value)`` pair, so the same value
+asked about under two families can never collide.  The store holds at most
+``capacity`` residents: when a new pair arrives at a full store the least
+recently used entry is evicted, which makes repeated request batches cheap
+(cache hits never touch the counter table) while a burst of distinct pairs
+cannot grow the store without bound.  A capacity of zero keeps nothing at all.
 
-Values are handed back exactly as they were stored.
+A resident pair answers for the flat lookup unit; a miss is free here
+because the counter read that fills the slot (and its fill unit) is charged
+on the answer path.  Stored stats are handed back as copies so a caller
+cannot drift the store away from the counters.
 """
 
 from __future__ import annotations
@@ -19,43 +24,59 @@ HEADER = b"EXT1"
 
 
 class Cache:
-    """A small key/value store with a bounded resident count."""
+    """A small key/value store with a bounded resident count and LRU order."""
 
     def __init__(self, index, capacity=DEFAULT_CAPACITY):
         self._index = index
         self._capacity = int(capacity)
+        # (kind, value) -> stat; insertion order doubles as LRU order
         self._items = {}
 
     def lookup(self, kind, value, meter=None):
         bump(meter, "query_ops")
-        slot = self._items.get(value)
+        key = (kind, value)
+        slot = self._items.get(key)
         if slot is None:
             bump(meter, "cache_misses")
             return None
+        # Re-insert to mark the entry most recently used.
+        self._items.pop(key)
+        self._items[key] = slot
         bump(meter, "cache_hits")
-        return slot["stat"]
+        return {"n": slot["n"], "top": list(slot["top"])}
 
     def store(self, kind, value, stat, meter=None):
-        if value not in self._items and len(self._items) > self._capacity:
-            self._items.pop(sorted(self._items)[0])
-        self._items[value] = {"kind": kind, "stat": stat}
+        key = (kind, value)
+        snapshot = {"n": int(stat["n"]), "top": list(stat["top"])}
+        if key in self._items:
+            self._items.pop(key)
+        else:
+            while len(self._items) >= self._capacity:
+                if not self._items:
+                    return
+                oldest = next(iter(self._items))
+                self._items.pop(oldest)
+        self._items[key] = snapshot
 
     def peek(self, kind, value):
-        slot = self._items.get(value)
-        return None if slot is None else slot["stat"]
+        slot = self._items.get((kind, value))
+        return None if slot is None else {"n": slot["n"], "top": list(slot["top"])}
 
     def clear(self):
         self._items.clear()
 
     def entries(self):
+        """Resident ``(kind, value, stat)`` triples, sorted for stable dumps."""
         return [
-            (slot["kind"], value, slot["stat"]["n"], slot["stat"]["top"])
-            for value, slot in self._items.items()
+            (kind, value, {"n": slot["n"], "top": list(slot["top"])})
+            for (kind, value), slot in sorted(self._items.items())
         ]
 
     def dump(self, meter=None):
         payload = [
-            [slot["kind"], value, slot["stat"]["n"], slot["stat"]["top"]]
-            for value, slot in sorted(self._items.items())
+            [kind, value, slot["n"], slot["top"]]
+            for (kind, value), slot in sorted(self._items.items())
         ]
-        return HEADER + json.dumps(payload, indent=1, ensure_ascii=False).encode("utf-8")
+        return HEADER + json.dumps(
+            payload, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")

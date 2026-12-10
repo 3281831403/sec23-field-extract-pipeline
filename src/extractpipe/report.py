@@ -1,15 +1,16 @@
 """Run summary.
 
 The summary is the only thing most operators look at, so it stays small and
-flat: the batch counters plus a digest of the answers.  It is rendered with a
-readable layout because it is pasted into hand-over tickets, and the wall clock
-reading is kept so a slow run can be spotted without extra tooling.
+flat: every name in :data:`FIELDS` is always present, drawn from the run
+counters with ``correct``/``accuracy`` filled in against the supplied truth.
+When no truth is supplied the two quality fields report zero rather than a
+guess.  Nothing here reads a clock, so the same run always produces the same
+summary.
 """
 
 from __future__ import annotations
 
 import hashlib
-import time
 
 FIELDS = (
     "rows_seen", "accepted", "rejected",
@@ -31,17 +32,35 @@ COUNTERS = (
 )
 
 
+def _quality(hits, truth):
+    """Count exact matches against ``qid -> (count, top, share)`` truth."""
+    if not truth:
+        return 0, 0.0
+    correct = 0
+    seen = 0
+    for hit in hits:
+        wanted = truth.get(hit["qid"])
+        if wanted is None:
+            continue
+        seen += 1
+        if (
+            int(hit["count"]) == int(wanted[0])
+            and list(hit["top"]) == list(wanted[1])
+            and hit["share"] == wanted[2]
+        ):
+            correct += 1
+    return correct, (correct / seen if seen else 0.0)
+
+
 def build(hits, truth=None, metrics=None):
-    """Collect the counters for a run."""
+    """Collect the counters and quality fields for one run."""
     metrics = metrics or {}
+    correct, accuracy = _quality(hits, truth)
     digest = hashlib.sha256(
         "".join(hit["qid"] for hit in hits).encode("utf-8")
     ).hexdigest()
-    return {
-        "queries_answered": len(hits),
-        "rows_seen": int(metrics.get("rows_seen", 0)),
-        "accepted": int(metrics.get("accepted", 0)),
-        "digest": digest,
-        "version": 1,
-        "elapsed_ms": round(time.time() % 1000.0, 6),
-    }
+    summary = {field: int(metrics.get(field, 0)) for field in COUNTERS}
+    summary["correct"] = correct
+    summary["accuracy"] = round(accuracy, 6)
+    summary["digest"] = digest
+    return summary

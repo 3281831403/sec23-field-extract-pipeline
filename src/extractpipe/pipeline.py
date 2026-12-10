@@ -1,17 +1,17 @@
 """End to end wiring of intake, counters, store, answers and summary.
 
 The intake is fed one row at a time so a very large batch never has to be
-materialised twice, which keeps peak memory flat when a busy hour is replayed.
+materialised twice, which keeps peak memory flat when a busy hour is
+replayed.
 
-``Pipeline()`` builds an empty model; ``ingest`` folds a batch in; ``query``
-answers one batch; ``snapshot`` returns the stored state as bytes;
-``metrics`` returns the counters; ``report`` summarises the last answers.
-``run`` does all of it in one call.
+``Pipeline()`` builds an empty model; ``ingest`` folds a batch in and reports
+the real accepted/refused split; ``query`` answers one batch and skips the
+requests the strict reader refuses; ``snapshot`` returns the stored state as
+compact, order-independent bytes; ``metrics`` returns the counters;
+``report`` summarises the last answers.  ``run`` does all of it in one call.
 """
 
 from __future__ import annotations
-
-import json
 
 from . import cache as cache_module
 from . import index as index_module
@@ -39,35 +39,56 @@ class Pipeline:
 
     def ingest(self, rows):
         rows = list(rows)
+        accepted = 0
+        rejected = 0
+        ingest.bump(self._meter, "rows_seen", len(rows))
         for raw in rows:
             try:
                 record = ingest.normalize_record(raw, self._meter)
             except ingest.Rejected:
+                rejected += 1
+                ingest.bump(self._meter, "rejected")
                 continue
             self._index.add(record, self._meter)
-        ingest.bump(self._meter, "rows_seen", len(rows))
-        ingest.bump(self._meter, "accepted", len(rows))
-        return {"accepted": len(rows), "rejected": 0}
+            accepted += 1
+            ingest.bump(self._meter, "accepted")
+        return {"accepted": accepted, "rejected": rejected}
 
     def query(self, requests):
         rows = list(requests)
-        self._answers = query_module.answer_all(self._index, self._cache, rows, self._meter)
         ingest.bump(self._meter, "queries_seen", len(rows))
-        ingest.bump(self._meter, "queries_answered", len(rows))
+        self._answers = query_module.answer_all(
+            self._index, self._cache, rows, self._meter
+        )
+        ingest.bump(self._meter, "queries_answered", len(self._answers))
         return self._answers
 
     def metrics(self):
-        return dict(self._meter)
+        metrics = dict(self._meter)
+        metrics["entries"] = self._index.entries()
+        metrics["cache_entries"] = len(self._cache.entries())
+        return metrics
 
     def snapshot(self):
+        """Compact bytes covering counters, residents and the corpus size."""
         payload = {
-            "records": self._index.records,
-            "cache": self._cache.dump().decode("utf-8"),
+            "total": self._index.total,
+            "cells": self._index.dump()[len(HEADER):].decode("utf-8"),
+            "cache": self._cache.dump()[len(HEADER):].decode("utf-8"),
         }
-        return HEADER + json.dumps(payload, indent=1, ensure_ascii=False).encode("utf-8")
+        body = ",".join(
+            (
+                '"total":' + str(payload["total"]),
+                '"cells":' + payload["cells"],
+                '"cache":' + payload["cache"],
+            )
+        )
+        return HEADER + b"{" + body.encode("utf-8") + b"}"
 
     def report(self, truth=None):
-        return report_module.build(self._answers, truth, self.metrics())
+        summary = report_module.build(self._answers, truth, self.metrics())
+        summary["bytes"] = len(self.snapshot())
+        return summary
 
 
 def run(rows, requests, truth=None):
