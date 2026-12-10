@@ -1,27 +1,48 @@
-"""Answering requests from the counters.
+"""Answering requests from the counters, through the bounded store.
 
-The counter table already holds everything an answer needs, so the answer path
-reads it directly.  The work over one requested key is charged flat, which
-keeps the number reported for a request stream easy to reason about.
+Every request is first checked against the store; a resident entry is
+served as-is, and only a miss touches the counter table and then files
+the reading for the next request.  A request that cannot be split is
+refused on its own — it costs the batch nothing and never stops the
+requests behind it.
 
-Four units are charged per request for the lookup it performs.
+One unit is charged per answered request, plus two more on a store miss
+for the counter read it performs.
 """
 
 from __future__ import annotations
 
+from . import ingest
 from .ingest import bump
 
+EXTRA = "share"
 
-def answer(index, cache, query, meter=None):
+
+def answer(index, cache, query, total, meter=None):
     """Answer one canonical request."""
-    kind = query["field"]
-    value = query["value"]
-    size = int(query["k"])
-    bump(meter, "query_ops", 4)
-    stat = index.examine(kind, value, meter)
-    return {"qid": query["qid"], "count": int(stat["n"]), "top": list(stat["top"])[:size]}
+    bump(meter, "query_ops")
+    stat = cache.lookup(query["field"], query["value"], meter)
+    if stat is None:
+        stat = index.examine(query["field"], query["value"], meter)
+        bump(meter, "query_ops", 2)
+        cache.store(query["field"], query["value"], stat, meter)
+    return {
+        "qid": query["qid"],
+        "count": int(stat["n"]),
+        "top": list(stat["top"])[: query["k"]],
+        EXTRA: round(stat["n"] / total, 6) if total else 0.0,
+    }
 
 
 def answer_all(index, cache, requests, meter=None):
-    """Answer every request in input order."""
-    return [answer(index, cache, request, meter) for request in requests]
+    """Answer every well-formed request in input order."""
+    answers = []
+    total = index.total
+    for raw in requests:
+        try:
+            query = ingest.normalize_query(raw)
+        except ingest.Rejected:
+            bump(meter, "queries_rejected")
+            continue
+        answers.append(answer(index, cache, query, total, meter))
+    return answers
